@@ -1,84 +1,73 @@
-import asyncio
-import uuid
+"""Reconciliation independently re-derives every balance and checks the ledger's invariants."""
 
-from app.database import async_session_maker
-from app.jobs.reconciliation import run_reconciliation
-from app.models import Account, LedgerEntry, Transaction, User
+from __future__ import annotations
 
+import pytest
+from sqlalchemy import text
 
-def _create_user_and_wallet(client, prefix):
-    email = f"{prefix}-{uuid.uuid4().hex[:8]}@example.com"
-    password = "secret123"
+from app.database import SessionLocal
+from app.jobs.reconciliation import ADVISORY_LOCK_ID, ReconciliationAlreadyRunning, run_reconciliation
+from tests.helpers import API, funded_user, register, transfer, withdraw
 
-    register = client.post(
-        "/api/v1/auth/register",
-        json={"email": email, "name": "Reconcile User", "password": password},
-    )
-    assert register.status_code == 200, register.text
-
-    login = client.post(
-        "/api/v1/auth/login",
-        json={"email": email, "password": password},
-    )
-    assert login.status_code == 200, login.text
-
-    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    account = client.post("/api/v1/accounts", headers=headers, json={"currency": "INR"})
-    assert account.status_code == 200, account.text
-    return headers, account.json()["account_id"]
+ADMIN = {'X-Admin-Key': 'test-admin-key'}
 
 
-def test_clean_ledger_reconciliation_status_ok(client):
-    headers, account_id = _create_user_and_wallet(client, "reconcile-ok")
-    deposit = client.post(
-        "/api/v1/deposits",
-        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
-        json={"account_id": account_id, "amount": "100.00", "currency": "INR"},
-    )
-    assert deposit.status_code == 200, deposit.text
+async def test_clean_ledger_reconciles(client):
+    alice = await funded_user(client, 'Alice', '500.00')
+    bob = await register(client, 'Bob')
+    await transfer(client, alice, bob.wallet_id, '120.00')
+    await withdraw(client, alice, '30.00')
 
-    async def check():
-        async with async_session_maker() as session:
-            log = await run_reconciliation(session)
-            assert log.status == "ok"
-            assert log.mismatches_found == 0
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
 
-    asyncio.run(check())
+    assert report.status == 'ok'
+    assert report.mismatches_found == 0
+    assert report.transactions_checked == 3
+    assert report.details['global_net'] == '0.00'
 
 
-def test_bad_ledger_entry_is_detected(client):
-    async def add_bad_entry():
-        async with async_session_maker() as session:
-            user = User(email=f"mismatch-{uuid.uuid4().hex[:8]}@example.com", name="Mismatch User", password_hash="dummy")
-            session.add(user)
-            await session.flush()
+async def test_reconciliation_catches_a_tampered_cached_balance(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    async with SessionLocal() as session:
+        # Someone "fixes" a balance by hand, bypassing the ledger.
+        await session.execute(text('UPDATE accounts SET balance = balance + 50 WHERE id = :id'), {'id': alice.wallet_id})
+        await session.commit()
 
-            account = Account(owner_id=user.id, account_type="user_wallet", currency="INR", is_active=True)
-            session.add(account)
-            await session.flush()
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
 
-            tx = Transaction(
-                idempotency_key=str(uuid.uuid4()),
-                request_hash="x" * 64,
-                type="transfer",
-                status="completed",
-                amount="25.00",
-                currency="INR",
-                from_account_id=account.id,
-                to_account_id=account.id,
-            )
-            session.add(tx)
-            await session.flush()
+    assert report.status == 'mismatch'
+    assert report.mismatches_found == 1
+    [drift] = report.details['wallet_balance_drift']
+    assert drift == {'account_id': alice.wallet_id, 'cached': '150.00', 'ledger': '100.00'}
 
-            session.add(LedgerEntry(transaction_id=tx.id, account_id=account.id, entry_type="debit", amount="25.00"))
-            await session.commit()
 
-    asyncio.run(add_bad_entry())
+async def test_only_one_reconciliation_runs_at_a_time(client):
+    async with SessionLocal() as holder:
+        await holder.execute(text('SELECT pg_advisory_xact_lock(:id)'), {'id': ADVISORY_LOCK_ID})
+        async with SessionLocal() as session:
+            with pytest.raises(ReconciliationAlreadyRunning):
+                await run_reconciliation(session)
+        await holder.rollback()
 
-    async def check():
-        async with async_session_maker() as session:
-            log = await run_reconciliation(session)
-            assert log.status == "mismatch_found"
-            assert log.mismatches_found >= 1
 
-    asyncio.run(check())
+async def test_admin_api_requires_the_admin_key(client):
+    assert (await client.post(f'{API}/admin/reconciliations')).status_code == 403
+    assert (await client.post(f'{API}/admin/reconciliations', headers={'X-Admin-Key': 'wrong'})).status_code == 403
+    # A normal user's token is not an admin key.
+    alice = await register(client, 'Alice')
+    assert (await client.post(f'{API}/admin/reconciliations', headers=alice.headers)).status_code == 403
+
+
+async def test_admin_can_run_and_read_reconciliation(client):
+    assert (await client.get(f'{API}/admin/reconciliations/latest', headers=ADMIN)).status_code == 404
+
+    await funded_user(client, 'Alice', '10.00')
+    run = await client.post(f'{API}/admin/reconciliations', headers=ADMIN)
+    assert run.status_code == 200
+    assert run.json()['status'] == 'ok'
+
+    latest = await client.get(f'{API}/admin/reconciliations/latest', headers=ADMIN)
+    assert latest.status_code == 200
+    assert latest.json()['id'] == run.json()['id']

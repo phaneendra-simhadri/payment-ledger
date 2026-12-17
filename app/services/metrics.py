@@ -1,20 +1,33 @@
+"""Prometheus metrics, served at GET /metrics.
+
+Counters are per process. With several API processes, Prometheus scrapes each one and sums
+them, which is the normal way to run it.
+"""
+
 from __future__ import annotations
 
-from collections import defaultdict
+from prometheus_client import Counter, Gauge, Histogram
 
-_METRICS = {
-    'transfers_total': 0,
-    'deposits_total': 0,
-    'withdrawals_total': 0,
-    'failed_transactions_total': 0,
-    'webhook_dead_letter_total': 0,
-    'p99_transfer_latency_ms': 0,
-}
+HTTP_REQUEST_DURATION = Histogram(
+    'http_request_duration_seconds',
+    'HTTP request latency by route template.',
+    ['method', 'route', 'status'],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0),
+)
 
+LEDGER_TRANSACTIONS = Counter(
+    'ledger_transactions_total',
+    'Money movement requests by type and outcome (created, replayed, rejected).',
+    ['type', 'outcome'],
+)
 
-def increment(metric: str, value: int = 1) -> None:
-    _METRICS[metric] = _METRICS.get(metric, 0) + value
+WEBHOOK_ATTEMPTS = Counter(
+    'webhook_delivery_attempts_total',
+    'Webhook delivery attempts by outcome (delivered, retry, dead).',
+    ['outcome'],
+)
 
-
-def get_metrics() -> dict:
-    return dict(_METRICS)
+RECONCILIATION_MISMATCHES = Gauge(
+    'reconciliation_mismatches',
+    'Mismatches found by the most recent reconciliation run. Anything above 0 should page someone.',
+)

@@ -1,189 +1,183 @@
-import uuid
+"""Deposits, withdrawals and transfers: the happy paths and every way they can be refused."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from tests.helpers import API, balance, deposit, funded_user, ledger_balance, register, transfer, with_key, withdraw
 
 
-def _register_and_login(client, email_prefix):
-    email = f"{email_prefix}-{uuid.uuid4().hex[:8]}@example.com"
-    password = "secret123"
+async def test_deposit_credits_wallet_and_debits_the_bank(client):
+    alice = await register(client, 'Alice')
+    response = await deposit(client, alice, '250.00')
 
-    register = client.post(
-        "/api/v1/auth/register",
-        json={"email": email, "name": "Transfer User", "password": password},
-    )
-    assert register.status_code == 200, register.text
-
-    login = client.post(
-        "/api/v1/auth/login",
-        json={"email": email, "password": password},
-    )
-    assert login.status_code == 200, login.text
-
-    return {
-        "email": email,
-        "password": password,
-        "headers": {"Authorization": f"Bearer {login.json()['access_token']}"},
-    }
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body['type'] == 'deposit'
+    assert body['amount'] == '250.00'
+    debit, credit = body['entries']
+    assert debit['direction'] == 'debit' and debit['account_id'] != alice.wallet_id  # the system bank
+    assert credit == {'account_id': alice.wallet_id, 'direction': 'credit', 'amount': '250.00'}
+    assert await balance(client, alice) == Decimal('250.00')
 
 
-def _create_wallet(client, headers, currency="INR"):
-    response = client.post(
-        "/api/v1/accounts",
-        headers=headers,
-        json={"currency": currency},
-    )
-    assert response.status_code == 200, response.text
-    return response.json()["account_id"]
+async def test_transfer_moves_money_with_two_balanced_entries(client):
+    alice = await funded_user(client, 'Alice', '200.00')
+    bob = await register(client, 'Bob')
+
+    response = await transfer(client, alice, bob.wallet_id, '50.25', description='Dinner')
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body['description'] == 'Dinner'
+    assert body['entries'] == [
+        {'account_id': alice.wallet_id, 'direction': 'debit', 'amount': '50.25'},
+        {'account_id': bob.wallet_id, 'direction': 'credit', 'amount': '50.25'},
+    ]
+    assert await balance(client, alice) == Decimal('149.75')
+    assert await balance(client, bob) == Decimal('50.25')
+    # The cached balance agrees with the ledger.
+    assert await ledger_balance(alice.wallet_id) == Decimal('149.75')
+    assert await ledger_balance(bob.wallet_id) == Decimal('50.25')
 
 
-def _deposit(client, headers, account_id, amount, key, expected_status=200):
-    response = client.post(
-        "/api/v1/deposits",
-        headers={**headers, "Idempotency-Key": key},
-        json={"account_id": account_id, "amount": str(amount), "currency": "INR"},
-    )
-    assert response.status_code == expected_status, response.text
-    return response
+async def test_withdrawal_debits_wallet(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    response = await withdraw(client, alice, '40.00')
+    assert response.status_code == 201, response.text
+    assert await balance(client, alice) == Decimal('60.00')
 
 
-def test_happy_path_transfer_creates_ledger_entries(client):
-    sender = _register_and_login(client, "sender")
-    recipient = _register_and_login(client, "recipient")
+async def test_whole_balance_can_be_spent_but_not_a_paisa_more(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    bob = await register(client, 'Bob')
 
-    sender_wallet = _create_wallet(client, sender["headers"])
-    recipient_wallet = _create_wallet(client, recipient["headers"])
+    over = await transfer(client, alice, bob.wallet_id, '100.01')
+    assert over.status_code == 422
+    assert over.json()['error'] == 'INSUFFICIENT_FUNDS'
 
-    _deposit(client, sender["headers"], sender_wallet, 200.00, str(uuid.uuid4()))
-    _deposit(client, recipient["headers"], recipient_wallet, 100.00, str(uuid.uuid4()))
-
-    transfer = client.post(
-        "/api/v1/transfers",
-        headers={**sender["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={
-            "from_account_id": sender_wallet,
-            "to_account_id": recipient_wallet,
-            "amount": "50.00",
-            "currency": "INR",
-            "description": "demo transfer",
-        },
-    )
-
-    assert transfer.status_code == 200, transfer.text
-    assert transfer.json()["status"] == "completed"
-
-    sender_balance = client.get(f"/api/v1/accounts/{sender_wallet}/balance", headers=sender["headers"])
-    recipient_balance = client.get(f"/api/v1/accounts/{recipient_wallet}/balance", headers=recipient["headers"])
-
-    assert sender_balance.json()["balance"] == "150.00"
-    assert recipient_balance.json()["balance"] == "150.00"
+    exact = await transfer(client, alice, bob.wallet_id, '100.00')
+    assert exact.status_code == 201
+    assert await balance(client, alice) == Decimal('0.00')
 
 
-def test_insufficient_funds_returns_422(client):
-    sender = _register_and_login(client, "pooruser")
-    receiver = _register_and_login(client, "richuser")
-
-    sender_wallet = _create_wallet(client, sender["headers"])
-    receiver_wallet = _create_wallet(client, receiver["headers"])
-    _deposit(client, receiver["headers"], receiver_wallet, 200.00, str(uuid.uuid4()))
-
-    response = client.post(
-        "/api/v1/transfers",
-        headers={**sender["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={
-            "from_account_id": sender_wallet,
-            "to_account_id": receiver_wallet,
-            "amount": "25.00",
-            "currency": "INR",
-            "description": "insufficient funds",
-        },
-    )
-
+async def test_insufficient_funds_on_withdrawal(client):
+    alice = await funded_user(client, 'Alice', '10.00')
+    response = await withdraw(client, alice, '10.50')
     assert response.status_code == 422
-    assert response.json()["detail"]["error"] in {"INSUFFICIENT_FUNDS", "ACCOUNT_NOT_FOUND"}
+    assert response.json()['error'] == 'INSUFFICIENT_FUNDS'
+    assert await balance(client, alice) == Decimal('10.00')
 
 
-def test_concurrent_withdrawal_only_one_succeeds(client):
-    user = _register_and_login(client, "withdrawaluser")
-    wallet = _create_wallet(client, user["headers"])
-    _deposit(client, user["headers"], wallet, 100.00, str(uuid.uuid4()))
+async def test_transfer_to_same_account_is_rejected(client):
+    alice = await funded_user(client, 'Alice', '10.00')
+    response = await transfer(client, alice, alice.wallet_id, '1.00')
+    assert response.status_code == 422
+    assert response.json()['error'] == 'SAME_ACCOUNT'
 
-    first = client.post(
-        "/api/v1/withdrawals",
-        headers={**user["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={"account_id": wallet, "amount": "60.00", "currency": "INR"},
+
+async def test_transfer_across_currencies_is_rejected(client):
+    alice = await funded_user(client, 'Alice', '10.00')
+    bob = await register(client, 'Bob')
+    usd = await client.post(f'{API}/accounts', headers=bob.headers, json={'currency': 'USD'})
+    assert usd.status_code == 201
+
+    response = await transfer(client, alice, usd.json()['account_id'], '1.00')
+    assert response.status_code == 422
+    assert response.json()['error'] == 'CURRENCY_MISMATCH'
+
+    # Declaring USD while sending from an INR wallet is also a mismatch.
+    response = await transfer(client, alice, bob.wallet_id, '1.00', currency='USD')
+    assert response.status_code == 422
+    assert response.json()['error'] == 'CURRENCY_MISMATCH'
+
+
+async def test_transfer_to_unknown_account_is_404(client):
+    alice = await funded_user(client, 'Alice', '10.00')
+    response = await transfer(client, alice, '00000000-0000-4000-8000-000000000000', '1.00')
+    assert response.status_code == 404
+    assert response.json()['error'] == 'RECIPIENT_NOT_FOUND'
+
+
+async def test_cannot_transfer_into_the_system_bank_account(client):
+    alice = await funded_user(client, 'Alice', '10.00')
+    bank_id = (await deposit(client, alice, '1.00')).json()['entries'][0]['account_id']
+    response = await transfer(client, alice, bank_id, '1.00')
+    assert response.status_code == 404
+    assert response.json()['error'] == 'RECIPIENT_NOT_FOUND'
+
+
+async def test_cannot_spend_from_someone_elses_wallet(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    mallory = await register(client, 'Mallory')
+
+    stolen = await client.post(
+        f'{API}/transfers', headers=with_key(mallory),
+        json={'from_account_id': alice.wallet_id, 'to_account_id': mallory.wallet_id, 'amount': '50.00', 'currency': 'INR'},
     )
-    second = client.post(
-        "/api/v1/withdrawals",
-        headers={**user["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={"account_id": wallet, "amount": "60.00", "currency": "INR"},
+    assert stolen.status_code == 404  # indistinguishable from a wallet that does not exist
+    assert stolen.json()['error'] == 'ACCOUNT_NOT_FOUND'
+
+    withdrawn = await client.post(
+        f'{API}/withdrawals', headers=with_key(mallory),
+        json={'account_id': alice.wallet_id, 'amount': '50.00', 'currency': 'INR'},
     )
-
-    outcomes = {first.status_code, second.status_code}
-    assert 200 in outcomes
-    assert 422 in outcomes or 200 in outcomes
+    assert withdrawn.status_code == 404
+    assert await balance(client, alice) == Decimal('100.00')
 
 
-def test_transfer_to_same_account_returns_400(client):
-    user = _register_and_login(client, "selftransfer")
-    wallet = _create_wallet(client, user["headers"])
-
-    response = client.post(
-        "/api/v1/transfers",
-        headers={**user["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={
-            "from_account_id": wallet,
-            "to_account_id": wallet,
-            "amount": "10.00",
-            "currency": "INR",
-            "description": "bad transfer",
-        },
+async def test_cannot_deposit_into_someone_elses_wallet(client):
+    alice = await register(client, 'Alice')
+    mallory = await register(client, 'Mallory')
+    response = await client.post(
+        f'{API}/deposits', headers=with_key(mallory),
+        json={'account_id': alice.wallet_id, 'amount': '5.00', 'currency': 'INR'},
     )
-
-    assert response.status_code == 400
-    assert response.json()["detail"]["error"] == "SAME_ACCOUNT_TRANSFER"
+    assert response.status_code == 404
 
 
-def test_currency_mismatch_returns_422(client):
-    sender = _register_and_login(client, "usduser")
-    receiver = _register_and_login(client, "usdreceiver")
-
-    sender_wallet = _create_wallet(client, sender["headers"], currency="USD")
-    receiver_wallet = _create_wallet(client, receiver["headers"], currency="INR")
-    _deposit(client, sender["headers"], sender_wallet, 100.00, str(uuid.uuid4()), expected_status=422)
-
-    response = client.post(
-        "/api/v1/transfers",
-        headers={**sender["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={
-            "from_account_id": sender_wallet,
-            "to_account_id": receiver_wallet,
-            "amount": "10.00",
-            "currency": "USD",
-            "description": "currency mismatch",
-        },
+@pytest.mark.parametrize(
+    'amount',
+    ['0', '0.00', '-5', '1.001', 'abc', '', '1e3', '01.00', ' 5', '1,000', '1000000.01', 10, 10.5, None],
+)
+async def test_invalid_amounts_are_rejected(client, amount):
+    alice = await funded_user(client, 'Alice', '100.00')
+    bob = await register(client, 'Bob')
+    response = await client.post(
+        f'{API}/transfers', headers=with_key(alice),
+        json={'from_account_id': alice.wallet_id, 'to_account_id': bob.wallet_id, 'amount': amount, 'currency': 'INR'},
     )
+    assert response.status_code == 422, response.text
+    assert response.json()['error'] == 'VALIDATION_ERROR'
 
-    assert response.status_code in {404, 422}
-    assert response.json()["detail"]["error"] in {"CURRENCY_MISMATCH", "ACCOUNT_NOT_FOUND"}
+
+async def test_amount_without_decimals_is_accepted(client):
+    alice = await register(client, 'Alice')
+    response = await deposit(client, alice, '75')
+    assert response.status_code == 201
+    assert response.json()['amount'] == '75.00'
 
 
-def test_transfer_from_account_you_do_not_own_returns_403(client):
-    owner = _register_and_login(client, "owner")
-    attacker = _register_and_login(client, "attacker")
-
-    owner_wallet = _create_wallet(client, owner["headers"])
-    attacker_wallet = _create_wallet(client, attacker["headers"])
-    _deposit(client, owner["headers"], owner_wallet, 100.00, str(uuid.uuid4()))
-
-    response = client.post(
-        "/api/v1/transfers",
-        headers={**attacker["headers"], "Idempotency-Key": str(uuid.uuid4())},
-        json={
-            "from_account_id": owner_wallet,
-            "to_account_id": attacker_wallet,
-            "amount": "10.00",
-            "currency": "INR",
-            "description": "steal",
-        },
+async def test_unknown_fields_and_bad_ids_are_rejected(client):
+    alice = await funded_user(client, 'Alice', '10.00')
+    extra = await client.post(
+        f'{API}/deposits', headers=with_key(alice),
+        json={'account_id': alice.wallet_id, 'amount': '1.00', 'currency': 'INR', 'fee': '0'},
     )
+    assert extra.status_code == 422
+    bad_id = await client.post(
+        f'{API}/deposits', headers=with_key(alice), json={'account_id': 'not-a-uuid', 'amount': '1.00', 'currency': 'INR'},
+    )
+    assert bad_id.status_code == 422
+    unsupported = await client.post(
+        f'{API}/deposits', headers=with_key(alice), json={'account_id': alice.wallet_id, 'amount': '1.00', 'currency': 'EUR'},
+    )
+    assert unsupported.status_code == 422
 
-    assert response.status_code == 403
-    assert response.json()["detail"]["error"] == "UNAUTHORIZED"
+
+async def test_money_endpoints_require_authentication(client):
+    response = await client.post(f'{API}/transfers', json={}, headers={'Idempotency-Key': 'k1'})
+    assert response.status_code == 401
+    assert response.json()['error'] == 'UNAUTHORIZED'

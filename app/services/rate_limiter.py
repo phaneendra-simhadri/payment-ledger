@@ -1,69 +1,105 @@
+"""Fixed-window rate limiting.
+
+Each (subject, window) pair gets a counter, for example `ratelimit:mutation:<user>:<minute number>`.
+Every request increments the counter. Past the limit, the API answers 429 with Retry-After.
+
+With REDIS_URL set, counters live in Redis and are shared by every API process. Without it they
+live in this process's memory, which is correct only for a single process (local development).
+If Redis is unreachable, requests are allowed through (fail open): a broken rate limiter should
+not take the payment API down with it.
+"""
+
 from __future__ import annotations
 
-import asyncio
 import time
-from typing import Any
+from dataclasses import dataclass
 
-import redis
-from fastapi import HTTPException, Request
-from jose import JWTError, jwt
-from starlette.responses import JSONResponse
+import structlog
+from fastapi import Depends, Request
+from redis import asyncio as redis_asyncio
+from redis.exceptions import RedisError
 
 from app.config import settings
+from app.errors import ApiError
+from app.models import User
+from app.security import current_user
 
-redis_client = None
-try:
-    redis_client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
-    redis_client.ping()
-except Exception:
-    redis_client = None
-
-memory_buckets: dict[str, dict[str, Any]] = {}
+logger = structlog.get_logger(__name__)
 
 
-def _bucket_key(user_id: str, kind: str) -> str:
-    return f'{user_id}:{kind}'
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    retry_after: int
 
 
-async def rate_limit_middleware(request: Request, call_next):
-    path = request.url.path
-    if not path.startswith('/api/v1/'):
-        return await call_next(request)
+class RateLimiter:
+    def __init__(self, redis_url: str | None) -> None:
+        self.redis = redis_asyncio.from_url(redis_url) if redis_url else None
+        self._memory: dict[str, int] = {}
+        self._memory_window: int | None = None
 
-    user_id = getattr(request.state, 'user_id', None)
-    if user_id is None:
-        authorization = request.headers.get('Authorization', '')
-        if authorization.lower().startswith('bearer '):
+    async def hit(self, subject: str, limit: int, window_seconds: int = 60) -> Decision:
+        now = time.time()
+        window = int(now // window_seconds)
+        retry_after = max(1, int(window_seconds - now % window_seconds))
+        key = f'ratelimit:{subject}:{window}'
+
+        if self.redis is not None:
             try:
-                claims = jwt.decode(authorization[7:], settings.jwt_secret, algorithms=['HS256'])
-                user_id = claims.get('user_id')
-            except JWTError:
-                user_id = None
-    if user_id is None:
-        return await call_next(request)
+                async with self.redis.pipeline(transaction=True) as pipe:
+                    pipe.incr(key)
+                    pipe.expire(key, window_seconds)
+                    count, _ = await pipe.execute()
+            except RedisError as exc:
+                logger.warning('rate_limiter_unavailable', error=str(exc))
+                return Decision(True, 0)
+        else:
+            if self._memory_window != window:  # a new window: forget the old counters
+                self._memory.clear()
+                self._memory_window = window
+            count = self._memory[key] = self._memory.get(key, 0) + 1
 
-    kind = 'mutation' if request.method in {'POST', 'PUT', 'DELETE', 'PATCH'} else 'read'
-    limit = 10 if kind == 'mutation' else 60
-    window = 1 if kind == 'mutation' else 60
+        return Decision(count <= limit, retry_after)
 
-    key = _bucket_key(str(user_id), kind)
-    now = time.time()
-    if redis_client is not None:
-        pipe = redis_client.pipeline()
-        pipe.incr(key)
-        pipe.expire(key, window)
-        count, _ = pipe.execute()
-        if int(count) > limit:
-            retry_after = max(1, int(window - (now % window)))
-            return JSONResponse(status_code=429, headers={'Retry-After': str(retry_after)}, content={'error': 'RATE_LIMITED', 'message': 'Too many requests'})
-        return await call_next(request)
+    async def ping(self) -> bool:
+        if self.redis is None:
+            return True
+        try:
+            return bool(await self.redis.ping())
+        except RedisError:
+            return False
 
-    bucket = memory_buckets.setdefault(key, {'count': 0, 'window_start': now})
-    if now - bucket['window_start'] > window:
-        bucket['count'] = 0
-        bucket['window_start'] = now
-    bucket['count'] += 1
-    if bucket['count'] > limit:
-        retry_after = max(1, int(window - (now - bucket['window_start'])))
-        return JSONResponse(status_code=429, headers={'Retry-After': str(retry_after)}, content={'error': 'RATE_LIMITED', 'message': 'Too many requests'})
-    return await call_next(request)
+    async def close(self) -> None:
+        if self.redis is not None:
+            await self.redis.aclose()
+
+
+limiter = RateLimiter(settings.redis_url)
+
+
+async def _enforce(subject: str, limit: int) -> None:
+    if not settings.rate_limit_enabled:
+        return
+    decision = await limiter.hit(subject, limit)
+    if not decision.allowed:
+        raise ApiError(
+            429, 'RATE_LIMITED', f'Too many requests. Retry in {decision.retry_after}s.',
+            headers={'Retry-After': str(decision.retry_after)},
+        )
+
+
+async def limit_mutations(user: User = Depends(current_user)) -> User:
+    await _enforce(f'mutation:{user.id}', settings.rate_limit_mutations_per_minute)
+    return user
+
+
+async def limit_reads(user: User = Depends(current_user)) -> User:
+    await _enforce(f'read:{user.id}', settings.rate_limit_reads_per_minute)
+    return user
+
+
+async def limit_logins(request: Request) -> None:
+    # Login is unauthenticated, so the limit is per client IP. It slows down password guessing.
+    client_ip = request.client.host if request.client else 'unknown'
+    await _enforce(f'login:{client_ip}', settings.rate_limit_logins_per_minute)

@@ -1,60 +1,45 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
-
-class DepositRequest(BaseModel):
-    account_id: str
-    amount: str = Field(..., pattern=r'^\d+(\.\d{1,2})?$')
-    currency: str = 'INR'
+from app.domain import Currency, Direction, TransactionType
+from app.schemas.common import Amount, RequestModel
 
 
-class WithdrawalRequest(BaseModel):
-    account_id: str
-    amount: str = Field(..., pattern=r'^\d+(\.\d{1,2})?$')
-    currency: str = 'INR'
+class DepositRequest(RequestModel):
+    account_id: UUID
+    amount: Amount
+    currency: Currency
 
 
-class TransferRequest(BaseModel):
-    from_account_id: str
-    to_account_id: str
-    amount: str = Field(..., pattern=r'^\d+(\.\d{1,2})?$')
-    currency: str = 'INR'
-    description: str | None = None
+class WithdrawalRequest(RequestModel):
+    account_id: UUID
+    amount: Amount
+    currency: Currency
 
 
-class TransactionResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class TransferRequest(RequestModel):
+    from_account_id: UUID
+    to_account_id: UUID
+    amount: Amount
+    currency: Currency
+    description: str | None = Field(default=None, max_length=140)
 
-    transaction_id: str
-    status: str
+
+class EntryOut(BaseModel):
+    account_id: UUID
+    direction: Direction
+    amount: str
+
+
+class TransactionOut(BaseModel):
+    transaction_id: UUID
+    type: TransactionType
     amount: str
     currency: str
+    description: str | None
+    entries: list[EntryOut]
     created_at: datetime
-
-
-class TransferResponse(TransactionResponse):
-    from_account_id: str | None = None
-    to_account_id: str | None = None
-
-
-class TransactionHistoryItem(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    transaction_id: str
-    type: str
-    amount: str
-    direction: str
-    status: str
-    created_at: datetime
-
-
-class AccountTransactionsResponse(BaseModel):
-    account_id: str
-    transactions: list[TransactionHistoryItem]
-    page: int = 1
-    page_size: int = 20
-    total: int = 0
