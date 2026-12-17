@@ -21,6 +21,11 @@ os.environ['WEBHOOK_SECRET'] = 'test-webhook-secret'
 os.environ['ADMIN_API_KEY'] = 'test-admin-key'
 os.environ['DB_POOL_SIZE'] = '20'
 os.environ['DB_MAX_OVERFLOW'] = '30'
+# Several tests deliberately queue ~100 requests on one wallet to prove correctness under
+# contention. On a slow CI runner the last of them can wait longer than the 3 s production
+# lock timeout and get 503, which those tests are not about. The test that proves the 503 path
+# sets its own 200 ms timeout.
+os.environ['DB_LOCK_TIMEOUT_MS'] = '30000'
 
 from collections.abc import AsyncIterator  # noqa: E402
 

@@ -43,6 +43,7 @@ async def test_connections_carry_server_side_safety_limits():
         idle = await session.scalar(text('SHOW idle_in_transaction_session_timeout'))
         name = await session.scalar(text('SHOW application_name'))
     assert (statement, idle, name) == ('15s', '30s', 'payment-ledger')
+    assert settings.db_lock_timeout_ms > 0  # applied per transaction with SET LOCAL, see ledger.set_lock_timeout
 
 
 async def test_other_database_errors_are_not_disguised_as_busy(client, monkeypatch):
