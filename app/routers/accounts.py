@@ -38,13 +38,14 @@ async def get_account(
 @router.get('/accounts/{account_id}/transactions', response_model=HistoryPage)
 async def account_history(
     account_id: UUID,
-    page: int = Query(1, ge=1, le=10_000),
-    page_size: int = Query(20, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=200, description='next_cursor from the previous page'),
+    limit: int = Query(20, ge=1, le=100),
     user: User = Depends(limit_reads),
     session: AsyncSession = Depends(get_session),
 ) -> HistoryPage:
+    """The wallet's entries, newest first, with running balances. Page with `next_cursor`."""
     account = await accounts.get_owned_wallet(session, user.id, account_id)
-    return await accounts.history(session, account, page, page_size)
+    return await accounts.history(session, account, cursor, limit)
 
 
 @router.get('/recipients', response_model=RecipientOut)

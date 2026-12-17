@@ -11,14 +11,26 @@ export default function Dashboard() {
     const { user } = useAuth()
     const { wallet, loading, error, refresh } = useWallet()
     const [recent, setRecent] = useState([])
+    const [inFlight, setInFlight] = useState([])
 
-    const loadRecent = useCallback(async () => {
+    const loadActivity = useCallback(async () => {
         if (!wallet) return
-        const { data } = await client.get(`/accounts/${wallet.account_id}/transactions`, { params: { page_size: 5 } })
-        setRecent(data.items)
+        const [history, pending] = await Promise.all([
+            client.get(`/accounts/${wallet.account_id}/transactions`, { params: { limit: 5 } }),
+            client.get('/payouts', { params: { status: 'pending' } }),
+        ])
+        setRecent(history.data.items)
+        setInFlight(pending.data)
     }, [wallet])
 
-    useEffect(() => { loadRecent().catch(() => {}) }, [loadRecent])
+    useEffect(() => { loadActivity().catch(() => {}) }, [loadActivity])
+
+    // While a payout is on its way, check every few seconds so the page shows the bank's answer.
+    useEffect(() => {
+        if (inFlight.length === 0) return undefined
+        const timer = setInterval(() => { refresh(); loadActivity().catch(() => {}) }, 3000)
+        return () => clearInterval(timer)
+    }, [inFlight.length, refresh, loadActivity])
 
     if (loading) return <p className="muted">Loading your wallet…</p>
     if (error) return <div className="error">{error}</div>
@@ -31,7 +43,7 @@ export default function Dashboard() {
             <p className="muted">Every movement below is two ledger entries: one debit, one credit.</p>
 
             <div className="dashboard-grid">
-                <BalanceCard wallet={wallet} />
+                <BalanceCard wallet={wallet} inFlight={inFlight} />
                 <div className="panel">
                     <div className="eyebrow">Pay someone</div>
                     <h2>Send money</h2>

@@ -23,6 +23,16 @@ engine = create_async_engine(
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
     pool_pre_ping=True,
+    # Server-side safety limits on every connection. A runaway query or a connection left
+    # inside an open transaction can otherwise hold locks forever and stall every request
+    # that needs the same wallet.
+    connect_args={
+        'server_settings': {
+            'statement_timeout': str(settings.db_statement_timeout_ms),
+            'idle_in_transaction_session_timeout': str(settings.db_idle_in_transaction_timeout_ms),
+            'application_name': 'payment-ledger',
+        }
+    },
 )
 
 # expire_on_commit=False: objects stay readable after commit, so we can build responses from

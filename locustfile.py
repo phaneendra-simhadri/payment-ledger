@@ -2,7 +2,8 @@
 
 Each simulated user registers, funds their wallet, then keeps sending money to other simulated
 users (picked at random, so wallets are locked by many requests at once), reading balances and
-history, and occasionally retrying a payment with the same idempotency key.
+history, withdrawing to the bank (payouts that the worker's simulated bank settles while the
+test runs), and occasionally retrying a payment with the same idempotency key.
 
 Run the API with RATE_LIMIT_ENABLED=false, otherwise the per-user limits throttle the test.
 Afterwards, POST /api/v1/admin/reconciliations to confirm the ledger is still consistent.
@@ -67,6 +68,13 @@ class WalletUser(HttpUser):
         ) as response:
             if response.headers.get('Idempotent-Replayed') != 'true':
                 response.failure('retry was not recognised as a replay')
+
+    @task(1)
+    def withdraw(self) -> None:
+        self.client.post(
+            '/api/v1/withdrawals', headers=self._with_key(), name='POST /withdrawals',
+            json={'account_id': self.wallet, 'amount': f'{random.randint(1, 20)}.{random.randint(0, 99):02d}', 'currency': 'INR'},
+        )
 
     @task(3)
     def balance(self) -> None:

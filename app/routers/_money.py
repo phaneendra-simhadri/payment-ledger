@@ -20,6 +20,7 @@ MONEY_RESPONSES: dict[int | str, dict[str, Any]] = {
     409: {'model': ErrorResponse, 'description': 'Idempotency-Key reused for a different request'},
     422: {'model': ErrorResponse, 'description': 'Invalid input, currency mismatch or insufficient funds'},
     429: {'model': ErrorResponse, 'description': 'Rate limited'},
+    503: {'model': ErrorResponse, 'description': 'Busy (lock or statement timeout): retry with the same Idempotency-Key'},
 }
 
 

@@ -3,7 +3,8 @@
     python -m scripts.smoke_test [base_url]        (default http://localhost:8080)
 
 It walks through the whole system the way a user and an operator would: sign up, add money,
-pay someone, retry the payment, check balances, confirm the worker delivered the webhooks,
+pay someone, retry the payment, check balances, withdraw to the bank (one payout the simulated
+bank settles, one it returns), page through history, confirm the worker delivered the webhooks,
 and run reconciliation. It exits non-zero on the first thing that is wrong.
 """
 
@@ -80,6 +81,37 @@ def main() -> None:
                                 json={**body, 'from_account_id': bob_wallet, 'to_account_id': alice_wallet, 'amount': '9999.00'})
         check(overdraft.json().get('error') == 'INSUFFICIENT_FUNDS', 'overdraft is refused')
 
+        payout_ids = {}
+        for amount in ('20.00', '10.13'):  # the simulated bank returns amounts ending in .13
+            withdrawal = client.post(f'{API}/withdrawals', headers={**bob, 'Idempotency-Key': str(uuid.uuid4())},
+                                     json={'account_id': bob_wallet, 'amount': amount, 'currency': 'INR'})
+            check(withdrawal.status_code == 201 and withdrawal.json()['payout']['status'] == 'pending',
+                  f'withdraw {amount}: payout pending')
+            payout_ids[amount] = withdrawal.json()['payout']['payout_id']
+
+        deadline = time.monotonic() + 60
+        statuses: dict = {}
+        while time.monotonic() < deadline:
+            statuses = {p['payout_id']: p['status'] for p in client.get(f'{API}/payouts', headers=bob).json()}
+            if 'pending' not in statuses.values():
+                break
+            time.sleep(1)
+        check(statuses.get(payout_ids['20.00']) == 'settled', 'the bank settled the 20.00 payout')
+        check(statuses.get(payout_ids['10.13']) == 'failed', 'the bank returned the 10.13 payout')
+        bob_balance = client.get(f'{API}/accounts/{bob_wallet}', headers=bob).json()['balance']
+        check(bob_balance == '100.50', f'returned money is back in the wallet (balance {bob_balance})')
+
+        first_page = client.get(f'{API}/accounts/{bob_wallet}/transactions', params={'limit': 2}, headers=bob).json()
+        second_page = client.get(f'{API}/accounts/{bob_wallet}/transactions',
+                                 params={'limit': 2, 'cursor': first_page['next_cursor']}, headers=bob).json()
+        check(first_page['items'][0]['type'] == 'payout_reversal' and first_page['items'][0]['balance_after'] == '100.50',
+              'history shows the returned payout with its running balance')
+        # Bob has 4 entries (transfer in, two withdrawals, one return): two full pages, then the end.
+        first_ids = {item['transaction_id'] for item in first_page['items']}
+        second_ids = {item['transaction_id'] for item in second_page['items']}
+        check(len(second_ids) == 2 and second_page['next_cursor'] is None and first_ids.isdisjoint(second_ids),
+              'history pages with a cursor, no entry twice')
+
         deadline = time.monotonic() + 30
         delivered: list = []
         while time.monotonic() < deadline:
@@ -90,7 +122,8 @@ def main() -> None:
         check(len(delivered) >= 2, 'worker delivered the signed webhooks')
 
         report = client.post(f'{API}/admin/reconciliations', headers=ADMIN).json()
-        check(report['status'] == 'ok' and report['details']['global_net'] == '0.00', 'reconciliation is clean')
+        check(report['status'] == 'ok' and report['details']['global_net'] == '0.00',
+              f"reconciliation is clean ({report['transactions_checked']} transactions)")
     print('\nAll smoke checks passed.')
 
 

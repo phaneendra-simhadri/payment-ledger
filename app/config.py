@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     database_url: str = 'postgresql+asyncpg://postgres:postgres@localhost:5432/payment_ledger'
     db_pool_size: int = 10
     db_max_overflow: int = 20
+    # How long a request may wait for a wallet's row lock before giving up with 503.
+    db_lock_timeout_ms: int = 3000
+    # Upper bound on any single SQL statement from the API (reconciliation lifts it for itself).
+    db_statement_timeout_ms: int = 15000
+    # A connection that sits inside an open transaction this long is killed, releasing its locks.
+    db_idle_in_transaction_timeout_ms: int = 30000
 
     # --- Auth -----------------------------------------------------------------------------
     jwt_secret: str = INSECURE_DEV_SECRET
@@ -55,9 +61,16 @@ class Settings(BaseSettings):
     reconciliation_interval_seconds: int = 3600
     worker_metrics_port: int | None = 9100
 
+    # --- Payouts ----------------------------------------------------------------------------
+    # The bank simulator (app/workers/bank_simulator.py) answers payouts after this delay. It
+    # stands in for a real bank integration, so it never runs in production.
+    simulated_bank_enabled: bool = True
+    payout_settlement_delay_seconds: int = 10
+
     @model_validator(mode='after')
     def _refuse_insecure_production_config(self) -> Settings:
         if self.environment == 'production':
+            self.simulated_bank_enabled = False
             for name in ('jwt_secret', 'webhook_secret'):
                 value = getattr(self, name)
                 if value == INSECURE_DEV_SECRET or len(value) < 32:

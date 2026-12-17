@@ -417,3 +417,50 @@ nav a,
         padding: 0;
     }
 }
+
+/* --- Payout status and running balances --- */
+.badge {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    vertical-align: 1px;
+    white-space: nowrap;
+}
+
+.badge.pending {
+    background: #fff4d6;
+    color: #8a5a00;
+}
+
+.badge.settled {
+    background: #e1f3ea;
+    color: #176b52;
+}
+
+.badge.failed {
+    background: #fde8e4;
+    color: #b93828;
+}
+
+.amount-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.in-flight {
+    margin: 10px 0 0;
+    font-size: 14px;
+}
+
+.in-flight .badge {
+    margin: 0 8px 0 0;
+}
+
+.small-note {
+    margin-top: -6px;
+    font-size: 13px;
+}
