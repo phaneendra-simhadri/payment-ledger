@@ -1,15 +1,21 @@
+# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-.pytest_cache/
+*.py[cod]
 .venv/
-.env
-.env.*
+.pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
-.DS_Store
+
+# Local configuration and data
+.env
+.env.*
+!.env.example
+*.db
 *.log
-ledger.db
+
+# Frontend
 frontend/node_modules/
 frontend/dist/
+
+.DS_Store

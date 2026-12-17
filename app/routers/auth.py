@@ -1,52 +1,52 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, EmailStr, Field
-from passlib.context import CryptContext
+from fastapi import APIRouter, Depends
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import async_session_maker
-from app.middleware.auth import create_jwt
-from app.models.user import User
+from app.database import get_session
+from app.domain import USER_WALLET
+from app.errors import ApiError
+from app.models import Account, User
+from app.schemas.auth import LoginRequest, RegisterRequest, TokenOut, UserOut
+from app.security import create_access_token, current_user, hash_password, verify_password
+from app.services.rate_limiter import limit_logins
 
 router = APIRouter(prefix='/auth', tags=['auth'])
-pwd_context = CryptContext(schemes=['bcrypt'], deprecated='auto')
+
+DEFAULT_CURRENCY = 'INR'
 
 
-class RegisterRequest(BaseModel):
-    email: EmailStr
-    name: str = Field(..., min_length=2, max_length=255)
-    password: str = Field(..., min_length=6, max_length=255)
+def user_out(user: User) -> UserOut:
+    return UserOut(user_id=user.id, email=user.email, name=user.name)
 
 
-class LoginRequest(BaseModel):
-    email: EmailStr
-    password: str = Field(..., min_length=6, max_length=255)
+@router.post('/register', status_code=201, response_model=UserOut)
+async def register(body: RegisterRequest, session: AsyncSession = Depends(get_session)) -> UserOut:
+    """Create a user and their first (INR) wallet in one database transaction."""
+    user = User(email=body.email.lower(), name=body.name, password_hash=await hash_password(body.password))
+    session.add(user)
+    try:
+        await session.flush()  # assigns user.id and surfaces a duplicate email right here
+    except IntegrityError:
+        await session.rollback()
+        raise ApiError(409, 'EMAIL_TAKEN', 'An account with this email already exists') from None
+    session.add(Account(owner_id=user.id, account_type=USER_WALLET, currency=DEFAULT_CURRENCY))
+    await session.commit()
+    return user_out(user)
 
 
-@router.post('/register')
-async def register(payload: RegisterRequest):
-    async with async_session_maker() as session:
-        existing = await session.execute(select(User).where(User.email == payload.email.lower()))
-        if existing.scalar_one_or_none() is not None:
-            raise HTTPException(status_code=400, detail={'error': 'USER_EXISTS', 'message': 'User already exists'})
-
-        user = User(
-            email=payload.email.lower(),
-            name=payload.name.strip(),
-            password_hash=pwd_context.hash(payload.password),
-        )
-        session.add(user)
-        await session.commit()
-        await session.refresh(user)
-        return {'user_id': str(user.id), 'email': user.email, 'name': user.name}
+@router.post('/login', response_model=TokenOut, dependencies=[Depends(limit_logins)])
+async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)) -> TokenOut:
+    user = await session.scalar(select(User).where(User.email == body.email.lower()))
+    # verify_password runs even when the user does not exist, so timing does not reveal that.
+    if not await verify_password(body.password, user.password_hash if user else None) or user is None:
+        raise ApiError(401, 'INVALID_CREDENTIALS', 'Email or password is incorrect')
+    token, expires_in = create_access_token(user.id)
+    return TokenOut(access_token=token, expires_in=expires_in)
 
 
-@router.post('/login')
-async def login(payload: LoginRequest):
-    async with async_session_maker() as session:
-        user = await session.scalar(select(User).where(User.email == payload.email.lower()))
-        if user is None or not pwd_context.verify(payload.password, user.password_hash):
-            raise HTTPException(status_code=401, detail={'error': 'INVALID_CREDENTIALS', 'message': 'Invalid credentials'})
-        token = create_jwt(str(user.id))
-        return {'access_token': token, 'token_type': 'bearer'}
+@router.get('/me', response_model=UserOut)
+async def me(user: User = Depends(current_user)) -> UserOut:
+    return user_out(user)

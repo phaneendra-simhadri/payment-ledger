@@ -330,3 +330,90 @@ input:focus {
         grid-column: 1;
     }
 }
+/* --- Added for the wallet actions, review step and history --- */
+button:disabled {
+    opacity: .55;
+    cursor: not-allowed;
+}
+
+.two-up {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+    margin: 18px 0 48px;
+}
+
+.compact-form {
+    margin-top: 18px;
+}
+
+.button-link {
+    display: inline-block;
+    margin-top: 14px;
+}
+
+.link-button {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    cursor: copy;
+}
+
+.review {
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px dashed #bcccdc;
+    display: grid;
+    gap: 14px;
+    max-width: 520px;
+}
+
+.big {
+    font-size: 30px;
+    letter-spacing: -.03em;
+}
+
+.small {
+    font-size: 12px;
+}
+
+.row.empty {
+    grid-template-columns: 1fr;
+}
+
+@media (max-width: 720px) {
+    .two-up {
+        grid-template-columns: 1fr;
+    }
+
+    .hide-mobile {
+        display: none;
+    }
+}
+
+nav a,
+.quiet-button {
+    white-space: nowrap;
+}
+
+@media (max-width: 420px) {
+    header {
+        gap: 10px;
+        padding: 0 12px;
+    }
+
+    .brand {
+        font-size: 18px;
+    }
+
+    nav {
+        gap: 9px;
+        font-size: 12.5px;
+    }
+
+    .quiet-button {
+        font-size: 12.5px;
+        padding: 0;
+    }
+}

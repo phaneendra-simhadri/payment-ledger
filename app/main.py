@@ -1,109 +1,77 @@
+"""The API process:  uvicorn app.main:app"""
+
 from __future__ import annotations
 
-import logging
-import time
-import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-import structlog
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import Response
 
 from app.config import settings
-from app.database import init_db
-from app.middleware.auth import auth_required
-from app.routers.accounts import router as accounts_router
-from app.routers.auth import router as auth_router
-from app.routers.deposits import router as deposits_router
-from app.routers.transfers import router as transfers_router
-from app.routers.withdrawals import router as withdrawals_router
-from app.services.rate_limiter import rate_limit_middleware
+from app.database import engine
+from app.errors import register_error_handlers
+from app.logging_setup import configure_logging
+from app.middleware.request_context import RequestContextMiddleware
+from app.routers import accounts, admin, auth, deposits, transfers, withdrawals
+from app.services.rate_limiter import limiter
 
-
-logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO))
-structlog.configure(processors=[structlog.processors.JSONRenderer()])
-logger = structlog.get_logger(__name__)
+configure_logging()
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    await init_db()
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
+    await limiter.close()
+    await engine.dispose()
 
 
-app = FastAPI(title='Payment Ledger', version='1.0.0', lifespan=lifespan)
+app = FastAPI(
+    title='Payment Ledger',
+    version='2.0.0',
+    description='Double-entry wallet ledger with idempotent, concurrency-safe money movement.',
+    lifespan=lifespan,
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_url],
-    allow_credentials=True,
-    allow_methods=['*'],
-    allow_headers=['*'],
+    allow_origins=settings.cors_origins,
+    allow_methods=['GET', 'POST'],
+    allow_headers=['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Request-ID'],
+    expose_headers=['Idempotent-Replayed', 'X-Request-ID', 'Retry-After'],
 )
+app.add_middleware(RequestContextMiddleware)
+register_error_handlers(app)
+
+for module in (auth, accounts, deposits, withdrawals, transfers, admin):
+    app.include_router(module.router, prefix='/api/v1')
 
 
-@app.middleware('http')
-async def request_id_middleware(request: Request, call_next):
-    request_id = str(uuid.uuid4())
-    request.state.request_id = request_id
-    start = time.perf_counter()
-    response = await call_next(request)
-    response.headers['X-Request-ID'] = request_id
-    response.headers['X-Process-Time'] = str(round((time.perf_counter() - start) * 1000, 2))
-    logger.info('request_completed', request_id=request_id, status_code=response.status_code)
-    return response
-
-
-@app.middleware('http')
-async def rate_limit_middleware_wrapper(request: Request, call_next):
-    if request.url.path.startswith('/api/v1/') and request.method in {'POST', 'GET'}:
-        return await rate_limit_middleware(request, call_next)
-    return await call_next(request)
-
-
-@app.get('/health')
-async def health():
-    from app.database import engine
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text('SELECT 1'))
-        db_ok = True
-    except Exception:
-        db_ok = False
-
-    try:
-        from app.services.rate_limiter import redis_client
-        if redis_client is not None:
-            redis_client.ping()
-            redis_ok = True
-        else:
-            redis_ok = True
-    except Exception:
-        redis_ok = False
-
-    if not db_ok or not redis_ok:
-        return JSONResponse(status_code=503, content={'status': 'error', 'db': 'down' if not db_ok else 'ok', 'redis': 'down' if not redis_ok else 'ok'})
-    return {'status': 'ok', 'db': 'ok', 'redis': 'ok'}
-
-
-@app.get('/api/v1/metrics')
-async def metrics():
-    from app.services.metrics import get_metrics
-    return get_metrics()
-
-
-@app.get('/api/v1/admin/reconcile')
-async def admin_reconcile():
-    from app.jobs.reconciliation import run_reconciliation
-    from app.database import async_session_maker
-    async with async_session_maker() as session:
-        await run_reconciliation(session)
+@app.get('/health', tags=['ops'])
+async def health() -> dict[str, str]:
+    """Liveness: the process is up. Deliberately checks nothing else."""
     return {'status': 'ok'}
 
 
-app.include_router(auth_router, prefix='/api/v1')
-app.include_router(accounts_router, prefix='/api/v1')
-app.include_router(deposits_router, prefix='/api/v1')
-app.include_router(withdrawals_router, prefix='/api/v1')
-app.include_router(transfers_router, prefix='/api/v1')
+@app.get('/ready', tags=['ops'])
+async def ready() -> JSONResponse:
+    """Readiness: can this process serve traffic? (Load balancers route only to ready instances.)"""
+    checks: dict[str, str] = {}
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text('SELECT 1'))
+        checks['database'] = 'ok'
+    except Exception:
+        checks['database'] = 'unavailable'
+    # The rate limiter fails open, so a Redis outage is reported but does not make us unready.
+    checks['redis'] = 'ok' if await limiter.ping() else 'degraded'
+    healthy = checks['database'] == 'ok'
+    return JSONResponse({'status': 'ok' if healthy else 'unavailable', **checks}, 200 if healthy else 503)
+
+
+@app.get('/metrics', tags=['ops'], include_in_schema=False)
+async def metrics() -> Response:
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

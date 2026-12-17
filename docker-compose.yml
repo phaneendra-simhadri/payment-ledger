@@ -1,60 +1,85 @@
-version: '3.9'
+# The whole system on one machine:  docker compose up --build
+#   App            http://localhost:8080    (frontend; it proxies /api to the API)
+#   API docs       http://localhost:8000/docs
+#   Webhook demo   docker compose logs -f webhook-receiver
+#
+# The secrets below are for local use only. Production reads them from a secret store.
+
+x-app-env: &app-env
+  ENVIRONMENT: development
+  DATABASE_URL: postgresql+asyncpg://ledger:ledger@db:5432/payment_ledger
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: local-compose-jwt-secret-not-for-production
+  WEBHOOK_SECRET: local-compose-webhook-secret-not-for-production
+  WEBHOOK_URL: http://webhook-receiver:9000/webhooks
+  ADMIN_API_KEY: local-admin-key
+  CORS_ORIGINS: '["http://localhost:8080","http://localhost:5173"]'
+  RECONCILIATION_INTERVAL_SECONDS: 300
 
 services:
-  api:
-    build: .
-    ports:
-      - "8000:8000"
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/payment_ledger
-      - REDIS_URL=redis://redis:6379/0
-      - JWT_SECRET=change-this-in-production
-      - WEBHOOK_SECRET=change-this-in-production
-      - FRONTEND_URL=http://localhost:5173
-      - WEBHOOK_URL=http://localhost:8000/webhooks
-      - ENVIRONMENT=production
-    depends_on:
-      - db
-      - redis
-    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
-
-  worker:
-    build: .
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/payment_ledger
-      - REDIS_URL=redis://redis:6379/0
-      - WEBHOOK_SECRET=change-this-in-production
-    depends_on:
-      - db
-      - redis
-    command: celery -A app.workers.celery_app worker --loglevel=info
-
-  beat:
-    build: .
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/payment_ledger
-      - REDIS_URL=redis://redis:6379/0
-      - WEBHOOK_SECRET=change-this-in-production
-    depends_on:
-      - db
-      - redis
-    command: celery -A app.workers.celery_app beat --loglevel=info
-
   db:
-    image: postgres:15
+    image: postgres:16-alpine
     environment:
       POSTGRES_DB: payment_ledger
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-    ports:
-      - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledger
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d payment_ledger"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Runs the migrations once, then exits. The API and worker start only after it succeeds.
+  migrate:
+    build: .
+    environment: *app-env
+    command: alembic upgrade head
+    depends_on:
+      db: {condition: service_healthy}
+
+  api:
+    build: .
+    environment:
+      <<: *app-env
+      # Trust X-Forwarded-For from the frontend proxy, so per-IP login limits see the real client.
+      FORWARDED_ALLOW_IPS: '*'
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+
+  worker:
+    build: .
+    environment: *app-env
+    command: python -m app.workers.main
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      disable: true
+
+  webhook-receiver:
+    build: .
+    environment:
+      WEBHOOK_SECRET: local-compose-webhook-secret-not-for-production
+    command: python -m scripts.webhook_receiver
+    healthcheck:
+      disable: true
+
+  frontend:
+    build: ./frontend
+    ports: ["8080:80"]
+    depends_on:
+      api: {condition: service_healthy}
 
 volumes:
   pgdata:

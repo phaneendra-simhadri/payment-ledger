@@ -1,0 +1,34 @@
+[project]
+name = "payment-ledger"
+version = "2.0.0"
+description = "Double-entry wallet ledger with idempotent, concurrency-safe money movement."
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 130
+target-version = "py312"
+extend-exclude = ["frontend"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "S", "SIM"]
+ignore = [
+    "S101",  # assert is how pytest works
+    "B008",  # FastAPI's Depends() in argument defaults is the intended pattern
+]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]  # the local alembic/ folder is migrations, not the package
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "S311"]  # test passwords and random amounts are fine
+"locustfile.py" = ["S311"]
+"alembic/versions/*" = ["S608"]  # migrations build SQL from constants
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.coverage.run]
+source = ["app"]
+# SQLAlchemy's async layer runs our code inside greenlets; without this, coverage loses track of it.
+concurrency = ["greenlet", "thread"]
+omit = ["app/workers/main.py"]

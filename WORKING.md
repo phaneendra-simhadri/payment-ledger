@@ -1,246 +1,95 @@
-# Working Guide
+# Developer guide
 
-This guide is the practical developer setup for the payment ledger project. It is meant to be clearer and easier to follow than the long specification documents when you are actually working on the codebase.
+How to run, test and change the project without Docker. For the one-command setup, see the
+[README](README.md).
 
-## 1. Project goal
+## Requirements
 
-This project is a fintech-style ledger service that models:
+- Python 3.12+
+- PostgreSQL 14+ (16 recommended)
+- Node.js 20+ (for the frontend)
+- Redis (optional: without it, rate limits are kept in memory)
 
-- wallet creation
-- deposits and withdrawals
-- peer-to-peer transfers
-- idempotent API writes
-- ledger-based balance derivation
-- async webhook delivery
-- reconciliation jobs and monitoring
-
-The core idea is that balances are not stored as mutable wallet totals. Instead, they are derived from the ledger, which keeps an append-only, auditable history of every movement.
-
-## 2. Requirements
-
-Before starting, make sure you have:
-
-- Python 3.11+
-- Node.js 18+
-- npm
-- Docker Desktop or Docker Engine (optional but useful for full stack testing)
-- Git
-
-On Windows, use PowerShell commands as shown below.
-
-## 3. Recommended local setup
-
-### Step 1: create and activate the environment
+## 1. Backend
 
 ```powershell
-cd "C:\Users\Phaneendra Simhadri\OneDrive - Amrita vishwa vidyapeetham\ledger"
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1          # macOS/Linux: source .venv/bin/activate
+pip install -r requirements-dev.txt
+Copy-Item .env.example .env           # then edit DATABASE_URL and the secrets
 ```
 
-### Step 2: configure environment variables
-
-Copy the sample file and edit it for your local values:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Example values:
-
-```env
-DATABASE_URL=sqlite+aiosqlite:///./ledger.db
-REDIS_URL=redis://localhost:6379/0
-JWT_SECRET=change-this-in-production
-WEBHOOK_SECRET=change-this-in-production
-WEBHOOK_URL=http://localhost:8000/webhooks
-FRONTEND_URL=http://localhost:5173
-ENVIRONMENT=development
-LOG_LEVEL=INFO
-RECONCILIATION_INTERVAL_MINUTES=60
-IDEMPOTENCY_KEY_TTL_HOURS=24
-```
-
-> If you are using PostgreSQL, replace the database URL with your local Postgres connection string.
-
-### Step 3: run the backend
-
-```powershell
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-Check the app:
-
-```powershell
-Invoke-RestMethod http://localhost:8000/health
-```
-
-Expected response:
-
-```json
-{"status":"ok","db":"ok","redis":"ok"}
-```
-
-If Redis is not running, the health endpoint may return a degraded response or 503.
-
-### Step 4: run the frontend
-
-Open a second terminal and run:
-
-```powershell
-cd frontend
-npm install
-npm run dev
-```
-
-Then visit:
-
-- http://localhost:5173
-
-## 4. Full stack with Docker
-
-This project includes Docker Compose for the full backend stack:
-
-```powershell
-docker compose up --build
-```
-
-The following services are exposed:
-
-- API: http://localhost:8000
-- Swagger UI: http://localhost:8000/docs
-- PostgreSQL: localhost:5432
-- Redis: localhost:6379
-
-To stop everything:
-
-```powershell
-docker compose down
-```
-
-To reset the database volume:
-
-```powershell
-docker compose down -v
-```
-
-## 5. Main project structure
-
-```text
-ledger/
-├── app/
-│   ├── config.py
-│   ├── database.py
-│   ├── main.py
-│   ├── middleware/
-│   ├── models/
-│   ├── routers/
-│   ├── services/
-│   ├── workers/
-│   └── jobs/
-├── alembic/
-├── frontend/
-├── tests/
-├── .env.example
-├── docker-compose.yml
-├── Dockerfile
-├── README.md
-├── WORKING.md
-├── requirements.txt
-├── pytest.ini
-├── locustfile.py
-└── alembic.ini
-```
-
-## 6. Useful commands
-
-### Run tests
-
-```powershell
-pytest -q
-```
-
-### Run with database migrations
+Create the database (for example `createdb payment_ledger`), then apply the schema:
 
 ```powershell
 alembic upgrade head
 ```
 
-### Start Celery worker
+Run the three processes, each in its own terminal:
 
 ```powershell
-celery -A app.workers.celery_app worker --loglevel=info
+uvicorn app.main:app --reload                 # API on :8000, docs at /docs
+python -m app.workers.main                    # webhook delivery + scheduled reconciliation
+python -m scripts.webhook_receiver            # example receiver on :9000 (matches WEBHOOK_URL in .env.example)
 ```
 
-### Start Celery Beat
+## 2. Frontend
 
 ```powershell
-celery -A app.workers.celery_app beat --loglevel=info
+cd frontend
+npm install
+npm run dev                                   # http://localhost:5173 (proxies /api to :8000)
 ```
 
-### Load testing
+## 3. Tests
+
+The tests need an empty PostgreSQL database that they are allowed to wipe:
 
 ```powershell
-locust
+createdb payment_ledger_test
+$env:TEST_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/payment_ledger_test"
+pytest                                        # 89 tests, about 20 s
+pytest --cov                                  # with coverage
+pytest tests/test_concurrency.py -v           # just the concurrency proofs
+ruff check .                                  # lint
 ```
 
-## 7. Typical development workflow
+The test suite builds the schema with the real migrations (downgrade to base, then upgrade to
+head), so it tests the migrations too.
 
-1. Update environment values in `.env`.
-2. Start Redis and Postgres if you are not using Docker.
-3. Run the API locally.
-4. Start the frontend.
-5. Register a user and create wallet(s).
-6. Make a deposit, withdrawal, or transfer.
-7. Inspect transaction history and balances.
-8. Use the idempotency key on write requests to test duplicate protection.
-9. Run the test suite before committing changes.
+## 4. End-to-end and load testing
 
-## 8. Common issues
+```powershell
+python -m scripts.smoke_test http://localhost:8000    # walks the whole system; needs ADMIN_API_KEY=local-admin-key
+$env:RATE_LIMIT_ENABLED = "false"; uvicorn app.main:app --workers 4
+locust -f locustfile.py --host http://localhost:8000 --headless -u 100 -r 20 -t 60s
+```
 
-### Redis is not connected
+## 5. Changing the schema
 
-- Make sure Redis is running.
-- Check the `REDIS_URL` value in `.env`.
-- If using Docker, run `docker compose up -d redis` or start the whole stack.
+Never edit a migration that has already run anywhere. Create a new one:
 
-### Database errors
+```powershell
+alembic revision -m "add holds table"
+```
 
-- Confirm the `DATABASE_URL` is valid.
-- Run `alembic upgrade head`.
-- If using SQLite locally, ensure the database file is writable.
+Write `upgrade()` and `downgrade()` by hand, then run `alembic upgrade head`. If the change
+touches money, add a constraint for it in the database, not only a check in Python.
 
-### JWT errors
+## 6. Where to start reading
 
-- Check that `JWT_SECRET` is set and not empty.
-- Make sure the same secret is used across the app startup and any clients that sign tokens.
+1. [app/services/ledger.py](app/services/ledger.py): the posting engine. Its docstring is the whole design in one page.
+2. [alembic/versions/0001_initial_schema.py](alembic/versions/0001_initial_schema.py): the rules the database enforces.
+3. [tests/test_concurrency.py](tests/test_concurrency.py) and [tests/test_idempotency.py](tests/test_idempotency.py): the proofs.
+4. [app/workers/webhook_tasks.py](app/workers/webhook_tasks.py): outbox delivery.
+5. [docs/DESIGN.md](docs/DESIGN.md): the reasoning, trade-offs and interview questions.
 
-### Frontend cannot connect to backend
+## 7. Troubleshooting
 
-- Confirm the backend is running on `http://localhost:8000`.
-- Ensure `FRONTEND_URL` and CORS configuration match the frontend origin.
-
-## 9. Working rules
-
-- Do not commit `.env` files with real secrets.
-- Use Alembic for database schema changes.
-- Prefer `.env.example` for configuration examples.
-- Keep the ledger logic consistent with double-entry accounting.
-- Add or update tests when changing money movement behavior.
-
-## 10. Good starting points
-
-If you want to understand the code quickly, begin here:
-
-- `app/main.py` — FastAPI app setup and health endpoints
-- `app/config.py` — environment settings
-- `app/database.py` — database engine and session configuration
-- `app/services/ledger.py` — money movement rules
-- `app/services/balance.py` — ledger-derived balances
-- `app/services/idempotency.py` — request deduplication
-- `app/routers/` — API endpoints
-- `tests/` — verification and regression coverage
-
-This is the fastest path to being productive in the repository.
+| Symptom | Fix |
+|---|---|
+| `relation "accounts" does not exist` | Run `alembic upgrade head` against the same `DATABASE_URL` the app uses. |
+| `No system bank account for INR` | Same cause: the migration seeds the system accounts. |
+| Production start fails with a `JWT_SECRET` error | Intended: set long random secrets in production. |
+| Frontend shows "Could not reach the server" | Is the API running on :8000? The Vite proxy forwards `/api` there. |
+| `/ready` reports `redis: degraded` | Redis is unreachable. Rate limiting is failing open, and everything else works. |
