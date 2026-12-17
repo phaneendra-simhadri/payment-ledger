@@ -3,5 +3,7 @@
 pytest==8.3.3
 pytest-asyncio==0.24.0
 pytest-cov==5.0.0
+# In GitHub Actions, shows each failing test as an annotation on the run page.
+pytest-github-actions-annotate-failures==0.3.0
 locust==2.31.0
 ruff==0.8.4
