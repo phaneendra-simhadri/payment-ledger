@@ -71,3 +71,72 @@ async def test_admin_can_run_and_read_reconciliation(client):
     latest = await client.get(f'{API}/admin/reconciliations/latest', headers=ADMIN)
     assert latest.status_code == 200
     assert latest.json()['id'] == run.json()['id']
+
+
+async def test_reconciliation_catches_a_broken_running_balance(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    bob = await register(client, 'Bob')
+    await transfer(client, alice, bob.wallet_id, '10.00')
+    await transfer(client, alice, bob.wallet_id, '20.00')
+    async with SessionLocal() as session:
+        # Someone with direct database access rewrites one line of Alice's statement.
+        await session.execute(text('ALTER TABLE ledger_entries DISABLE TRIGGER ledger_entries_append_only'))
+        seq = await session.scalar(
+            text("SELECT seq FROM ledger_entries WHERE account_id = :id AND amount = 10.00"), {'id': alice.wallet_id}
+        )
+        await session.execute(text('UPDATE ledger_entries SET balance_after = 95.00 WHERE seq = :seq'), {'seq': seq})
+        await session.execute(text('ALTER TABLE ledger_entries ENABLE TRIGGER ledger_entries_append_only'))
+        await session.commit()
+
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
+
+    assert report.status == 'mismatch'
+    [broken] = report.details['running_balance_breaks']
+    assert broken == {'account_id': alice.wallet_id, 'seq': str(seq), 'balance_after': '95.00', 'expected': '90.00'}
+    assert report.details['wallet_balance_drift'] == []  # the final total is still right: only the chain check sees it
+
+
+async def test_reconciliation_catches_payout_clearing_that_does_not_match_pending_payouts(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    await withdraw(client, alice, '30.00')
+    async with SessionLocal() as session:
+        # A pending payout appears that no money ever moved for.
+        await session.execute(text("""
+            INSERT INTO payouts (user_id, account_id, amount, currency, withdrawal_transaction_id)
+            SELECT a.owner_id, a.id, 12.00, 'INR', (SELECT id FROM transactions WHERE type = 'deposit')
+              FROM accounts a WHERE a.id = :id"""), {'id': alice.wallet_id})
+        await session.commit()
+
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
+
+    assert report.details['payout_clearing_mismatch'] == [
+        {'currency': 'INR', 'clearing_balance': '30.00', 'pending_payouts': '42.00'}
+    ]
+
+
+async def test_reconciliation_catches_a_payout_status_that_contradicts_the_ledger(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    payout_id = (await withdraw(client, alice, '30.00')).json()['payout']['payout_id']
+    await client.post(f'{API}/admin/payouts/{payout_id}/settle', headers=ADMIN)
+    async with SessionLocal() as session:
+        # The money left the platform, but someone marks the payout as returned.
+        await session.execute(
+            text("UPDATE payouts SET status = 'failed', failure_reason = 'edited' WHERE id = :id"), {'id': payout_id}
+        )
+        await session.commit()
+
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
+
+    [mismatch] = report.details['payout_ledger_mismatch']
+    assert mismatch['payout_id'] == payout_id and mismatch['closing_type'] == 'payout_settlement'
+
+
+async def test_reconciliation_refuses_a_session_that_already_ran_a_query():
+    """Its REPEATABLE READ snapshot can only be set up on a fresh transaction."""
+    async with SessionLocal() as session:
+        await session.execute(text('SELECT 1'))
+        with pytest.raises(RuntimeError, match='has not run anything'):
+            await run_reconciliation(session)

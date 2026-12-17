@@ -12,10 +12,14 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_session
+from app.domain import PayoutStatus
 from app.errors import ApiError
 from app.jobs.reconciliation import ReconciliationAlreadyRunning, run_reconciliation
-from app.models import ReconciliationLog, WebhookDelivery
+from app.models import Payout, ReconciliationLog, WebhookDelivery
+from app.schemas.transaction import FailPayoutRequest, PayoutOut
 from app.security import require_admin
+from app.services import payouts
+from app.services.ledger import payout_out
 
 router = APIRouter(prefix='/admin', tags=['admin'], dependencies=[Depends(require_admin)])
 
@@ -90,3 +94,33 @@ async def retry_webhook(event_id: UUID, session: AsyncSession = Depends(get_sess
     if result.rowcount == 0:
         raise ApiError(404, 'NOT_FOUND', 'No dead webhook event with that id')
     return {'status': 'scheduled'}
+
+
+# --- Payouts: what an operator does with the bank's report -------------------------------------
+
+
+@router.get('/payouts', response_model=list[PayoutOut])
+async def list_payouts(
+    status: PayoutStatus = 'pending',
+    limit: int = Query(50, ge=1, le=500),
+    session: AsyncSession = Depends(get_session),
+) -> list[PayoutOut]:
+    """Payouts in one state, oldest first: the order in which the bank should answer them."""
+    rows = await session.scalars(
+        select(Payout).where(Payout.status == status).order_by(Payout.created_at, Payout.id).limit(limit)
+    )
+    return [payout_out(payout) for payout in rows]
+
+
+@router.post('/payouts/{payout_id}/settle', response_model=PayoutOut)
+async def settle_payout(payout_id: UUID, session: AsyncSession = Depends(get_session)) -> PayoutOut:
+    """The bank confirmed the payout. Safe to repeat; refused (409) if the payout already failed."""
+    return (await payouts.resolve(session, payout_id, 'settled')).payout
+
+
+@router.post('/payouts/{payout_id}/fail', response_model=PayoutOut)
+async def fail_payout(
+    payout_id: UUID, body: FailPayoutRequest, session: AsyncSession = Depends(get_session)
+) -> PayoutOut:
+    """The bank returned the payout: the money goes back to the wallet. Refused (409) if it already settled."""
+    return (await payouts.resolve(session, payout_id, 'failed', body.reason)).payout

@@ -86,3 +86,24 @@ async def ledger_balance(wallet_id: str) -> Decimal:
 async def count(table: str) -> int:
     async with SessionLocal() as session:
         return await session.scalar(text(f'SELECT COUNT(*) FROM {table}'))  # noqa: S608 (test-only, fixed names)
+
+
+ADMIN = {'X-Admin-Key': 'test-admin-key'}
+
+
+async def settle(client: httpx.AsyncClient, payout_id: str) -> httpx.Response:
+    return await client.post(f'{API}/admin/payouts/{payout_id}/settle', headers=ADMIN)
+
+
+async def fail(client: httpx.AsyncClient, payout_id: str, reason: str = 'Account closed') -> httpx.Response:
+    return await client.post(f'{API}/admin/payouts/{payout_id}/fail', headers=ADMIN, json={'reason': reason})
+
+
+async def system_balance(account_type: str, currency: str = 'INR') -> Decimal:
+    """Ledger balance of a system account (system_bank or payout_clearing)."""
+    async with SessionLocal() as session:
+        account_id = await session.scalar(
+            text('SELECT id FROM accounts WHERE account_type = :type AND currency = :currency'),
+            {'type': account_type, 'currency': currency},
+        )
+        return await services_balance.ledger_balance(session, account_id)

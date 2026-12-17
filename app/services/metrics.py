@@ -31,3 +31,15 @@ RECONCILIATION_MISMATCHES = Gauge(
     'reconciliation_mismatches',
     'Mismatches found by the most recent reconciliation run. Anything above 0 should page someone.',
 )
+
+PAYOUTS_RESOLVED = Counter(
+    'payouts_resolved_total',
+    'Payouts the bank settled or returned.',
+    ['outcome'],
+)
+
+DATABASE_BUSY = Counter(
+    'database_busy_total',
+    'Requests answered 503 because the database gave up waiting (lock timeout, statement timeout, deadlock).',
+    ['reason'],
+)

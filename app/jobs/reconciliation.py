@@ -9,6 +9,14 @@ such as someone editing a cached balance by hand. Checks:
   3. negative wallets          - a wallet whose ledger balance is below zero (same query as 2)
   4. global conservation       - the sum of every entry in the ledger must be exactly 0:
                                  money is only ever moved, never created or destroyed
+  5. running balances          - each wallet entry's balance_after must equal the sum of the
+                                 wallet's entries up to and including it (in seq order). This
+                                 catches a missing or altered entry anywhere in the history,
+                                 not just a wrong final total
+  6. payout clearing           - each currency's clearing account must hold exactly the sum of
+                                 its pending payouts: money in flight is fully accounted for
+  7. payout <-> ledger         - a settled payout is closed by a settlement, a failed one by a
+                                 reversal, both for the payout's amount
 
 All checks run in one REPEATABLE READ transaction, so they see one consistent snapshot even
 while transfers keep committing. A transaction-scoped advisory lock ensures that only one run
@@ -57,6 +65,41 @@ WALLET_DRIFT = text("""
      LIMIT :limit
 """)
 
+RUNNING_BALANCE_BREAKS = text("""
+    SELECT account_id::text AS account_id, seq, balance_after, expected
+      FROM (SELECT e.account_id, e.seq, e.balance_after,
+                   SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END)
+                       OVER (PARTITION BY e.account_id ORDER BY e.seq) AS expected
+              FROM ledger_entries e
+              JOIN accounts a ON a.id = e.account_id
+             WHERE a.account_type = 'user_wallet') chained
+     WHERE balance_after IS DISTINCT FROM expected
+     ORDER BY account_id, seq
+     LIMIT :limit
+""")
+
+PAYOUT_CLEARING_MISMATCH = text("""
+    SELECT currency, clearing_balance, pending_payouts
+      FROM (SELECT a.currency,
+                   COALESCE((SELECT SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END)
+                               FROM ledger_entries e WHERE e.account_id = a.id), 0) AS clearing_balance,
+                   COALESCE((SELECT SUM(p.amount)
+                               FROM payouts p WHERE p.currency = a.currency AND p.status = 'pending'), 0) AS pending_payouts
+              FROM accounts a
+             WHERE a.account_type = 'payout_clearing') per_currency
+     WHERE clearing_balance <> pending_payouts
+""")
+
+PAYOUT_LEDGER_MISMATCH = text("""
+    SELECT p.id::text AS payout_id, p.status, t.type AS closing_type, t.amount AS closing_amount
+      FROM payouts p
+      JOIN transactions t ON t.id = p.resolution_transaction_id
+     WHERE (p.status = 'settled' AND t.type <> 'payout_settlement')
+        OR (p.status = 'failed' AND t.type <> 'payout_reversal')
+        OR t.amount <> p.amount
+     LIMIT :limit
+""")
+
 GLOBAL_NET = text("""
     SELECT COALESCE(SUM(CASE WHEN direction = 'credit' THEN amount ELSE -amount END), 0) FROM ledger_entries
 """)
@@ -68,19 +111,27 @@ class ReconciliationAlreadyRunning(Exception):
 
 async def run_reconciliation(session: AsyncSession) -> ReconciliationLog:
     started = time.perf_counter()
-    # Must be the first statement of the transaction for the isolation level to apply.
+    if session.in_transaction():
+        # The isolation level can only be chosen before the transaction's first statement. On a
+        # used session it would be silently ignored, and the checks could see different moments.
+        raise RuntimeError('run_reconciliation needs a session that has not run anything yet')
     await session.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
     if not await session.scalar(text('SELECT pg_try_advisory_xact_lock(:id)'), {'id': ADVISORY_LOCK_ID}):
         await session.rollback()
         raise ReconciliationAlreadyRunning
+    # A full audit legitimately runs longer than the API's per-statement limit.
+    await session.execute(text("SELECT set_config('statement_timeout', '0', true)"))
 
     unbalanced = [_row(row) for row in await session.execute(UNBALANCED_TRANSACTIONS, {'limit': MAX_REPORTED})]
     drift = [_row(row) for row in await session.execute(WALLET_DRIFT, {'limit': MAX_REPORTED})]
+    running = [_row(row) for row in await session.execute(RUNNING_BALANCE_BREAKS, {'limit': MAX_REPORTED})]
+    clearing = [_row(row) for row in await session.execute(PAYOUT_CLEARING_MISMATCH)]
+    payouts = [_row(row) for row in await session.execute(PAYOUT_LEDGER_MISMATCH, {'limit': MAX_REPORTED})]
     global_net = Decimal(await session.scalar(GLOBAL_NET))
     accounts_checked = await session.scalar(select(func.count()).select_from(Account))
     transactions_checked = await session.scalar(select(func.count()).select_from(Transaction))
 
-    mismatches = len(unbalanced) + len(drift) + (1 if global_net != 0 else 0)
+    mismatches = len(unbalanced) + len(drift) + len(running) + len(clearing) + len(payouts) + (1 if global_net != 0 else 0)
     log = ReconciliationLog(
         status='ok' if mismatches == 0 else 'mismatch',
         accounts_checked=accounts_checked,
@@ -89,6 +140,9 @@ async def run_reconciliation(session: AsyncSession) -> ReconciliationLog:
         details={
             'unbalanced_transactions': unbalanced,
             'wallet_balance_drift': drift,
+            'running_balance_breaks': running,
+            'payout_clearing_mismatch': clearing,
+            'payout_ledger_mismatch': payouts,
             'global_net': str(global_net),
         },
         duration_ms=int((time.perf_counter() - started) * 1000),

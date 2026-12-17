@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.domain import Currency, Direction, TransactionType
+from app.domain import Currency, Direction, PayoutStatus, TransactionType
 from app.schemas.common import Amount, RequestModel
 
 
@@ -43,3 +43,26 @@ class TransactionOut(BaseModel):
     description: str | None
     entries: list[EntryOut]
     created_at: datetime
+
+
+class PayoutOut(BaseModel):
+    payout_id: UUID
+    account_id: UUID
+    amount: str
+    currency: str
+    status: PayoutStatus
+    failure_reason: str | None
+    withdrawal_transaction_id: UUID
+    resolution_transaction_id: UUID | None
+    created_at: datetime
+    resolved_at: datetime | None
+
+
+class WithdrawalOut(TransactionOut):
+    """A withdrawal moves money into payout clearing and opens a payout, which settles later."""
+
+    payout: PayoutOut
+
+
+class FailPayoutRequest(RequestModel):
+    reason: str = Field(min_length=1, max_length=200)

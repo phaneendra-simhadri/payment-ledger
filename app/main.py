@@ -17,7 +17,7 @@ from app.database import engine
 from app.errors import register_error_handlers
 from app.logging_setup import configure_logging
 from app.middleware.request_context import RequestContextMiddleware
-from app.routers import accounts, admin, auth, deposits, transfers, withdrawals
+from app.routers import accounts, admin, auth, deposits, payouts, transfers, withdrawals
 from app.services.rate_limiter import limiter
 
 configure_logging()
@@ -46,7 +46,7 @@ app.add_middleware(
 app.add_middleware(RequestContextMiddleware)
 register_error_handlers(app)
 
-for module in (auth, accounts, deposits, withdrawals, transfers, admin):
+for module in (auth, accounts, deposits, withdrawals, payouts, transfers, admin):
     app.include_router(module.router, prefix='/api/v1')
 
 
