@@ -134,6 +134,47 @@ async def test_reconciliation_catches_a_payout_status_that_contradicts_the_ledge
     assert mismatch['payout_id'] == payout_id and mismatch['closing_type'] == 'payout_settlement'
 
 
+async def test_reconciliation_catches_money_created_from_nothing(client):
+    alice = await funded_user(client, 'Alice', '100.00')
+    await withdraw(client, alice, '30.00')
+    async with SessionLocal() as session:
+        # With the balance trigger off, someone adds a credit that has no matching debit.
+        await session.execute(text('ALTER TABLE ledger_entries DISABLE TRIGGER ledger_entries_balanced'))
+        deposit_id = await session.scalar(text("SELECT id::text FROM transactions WHERE type = 'deposit'"))
+        await session.execute(text("""
+            INSERT INTO ledger_entries (transaction_id, account_id, direction, amount)
+            SELECT CAST(:id AS uuid), id, 'credit', 5.00 FROM accounts WHERE account_type = 'system_bank' AND currency = 'INR'
+            """), {'id': deposit_id})
+        await session.execute(text('ALTER TABLE ledger_entries ENABLE TRIGGER ledger_entries_balanced'))
+        await session.commit()
+
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
+
+    assert report.status == 'mismatch'
+    assert report.details['global_net'] == '5.00'  # the books no longer sum to zero...
+    assert report.details['unbalanced_transactions'] == [  # ...and this is the transaction to look at
+        {'transaction_id': deposit_id, 'entries': '3', 'net': '5.00'}
+    ]
+    assert report.mismatches_found == 2  # no wallet or payout is involved, so no other check sees it
+
+
+async def test_reconciliation_catches_transactions_whose_entries_are_gone(client):
+    await funded_user(client, 'Alice', '100.00')
+    async with SessionLocal() as session:
+        # TRUNCATE does not fire the append-only row trigger, so the database allows this.
+        await session.execute(text('TRUNCATE ledger_entries'))
+        await session.commit()
+
+    async with SessionLocal() as session:
+        report = await run_reconciliation(session)
+
+    assert report.status == 'mismatch'
+    assert report.details['global_net'] == '0'  # an empty ledger still sums to zero: the global check is blind here
+    [emptied] = report.details['unbalanced_transactions']
+    assert (emptied['entries'], emptied['net']) == ('0', '0')
+
+
 async def test_reconciliation_refuses_a_session_that_already_ran_a_query():
     """Its REPEATABLE READ snapshot can only be set up on a fresh transaction."""
     async with SessionLocal() as session:

@@ -5,7 +5,8 @@
 It walks through the whole system the way a user and an operator would: sign up, add money,
 pay someone, retry the payment, check balances, withdraw to the bank (one payout the simulated
 bank settles, one it returns), page through history, confirm the worker delivered the webhooks,
-and run reconciliation. It exits non-zero on the first thing that is wrong.
+run reconciliation, and check that a faked client address does not dodge the login limit. It
+exits non-zero on the first thing that is wrong.
 """
 
 from __future__ import annotations
@@ -41,12 +42,40 @@ def wait_until_up(client: httpx.Client, timeout: float = 120) -> None:
     check(False, f'stack did not come up at {BASE} within {timeout:.0f}s')
 
 
+def post_when_allowed(client: httpx.Client, path: str, body: dict[str, str]) -> httpx.Response:
+    """POST, waiting out a rate limit left over from a run that finished moments ago."""
+    response = client.post(f'{API}{path}', json=body)
+    if response.status_code == 429:
+        seconds = int(response.headers['Retry-After'])
+        print(f'...   rate limited by an earlier run, waiting {seconds}s')
+        time.sleep(seconds + 1)
+        response = client.post(f'{API}{path}', json=body)
+    return response
+
+
+def check_login_limit(client: httpx.Client) -> None:
+    """Guess passwords while claiming to be a new client each time. The proxy must ignore the claim.
+
+    The limit is 10 a minute, so of 21 quick guesses at least 11 share a window: one must get 429.
+    Every guess uses a different email, so the per-account limit plays no part.
+    """
+    if 'nginx' not in client.get(BASE).headers.get('Server', ''):
+        print('skip  login limit with a faked address: only meaningful through the nginx proxy')
+        return
+    for i in range(21):
+        guess = client.post(f'{API}/auth/login', headers={'X-Forwarded-For': f'203.0.113.{i}'},
+                            json={'email': f'nobody-{uuid.uuid4().hex[:8]}@example.com', 'password': 'a wrong guess'})
+        if guess.status_code == 429:
+            break
+    check(guess.status_code == 429, 'a faked X-Forwarded-For does not dodge the login limit')
+
+
 def signup(client: httpx.Client, name: str) -> tuple[dict[str, str], str, str]:
     email = f'{name.lower()}-{uuid.uuid4().hex[:6]}@example.com'
     password = 'smoke-test-password'  # noqa: S105 (throwaway test account)
-    check(client.post(f'{API}/auth/register', json={'email': email, 'name': name, 'password': password}).status_code == 201,
-          f'register {name}')
-    token = client.post(f'{API}/auth/login', json={'email': email, 'password': password}).json()['access_token']
+    registered = post_when_allowed(client, '/auth/register', {'email': email, 'name': name, 'password': password})
+    check(registered.status_code == 201, f'register {name}')
+    token = post_when_allowed(client, '/auth/login', {'email': email, 'password': password}).json()['access_token']
     headers = {'Authorization': f'Bearer {token}'}
     wallet = client.get(f'{API}/accounts', headers=headers).json()[0]['account_id']
     return headers, wallet, email
@@ -124,6 +153,8 @@ def main() -> None:
         report = client.post(f'{API}/admin/reconciliations', headers=ADMIN).json()
         check(report['status'] == 'ok' and report['details']['global_net'] == '0.00',
               f"reconciliation is clean ({report['transactions_checked']} transactions)")
+
+        check_login_limit(client)  # last, because it uses up this minute's logins
     print('\nAll smoke checks passed.')
 
 

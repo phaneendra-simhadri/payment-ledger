@@ -47,7 +47,9 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_mutations_per_minute: int = 60
     rate_limit_reads_per_minute: int = 300
-    rate_limit_logins_per_minute: int = 10
+    rate_limit_logins_per_minute: int = 10  # per client IP
+    rate_limit_logins_per_account_per_minute: int = 20  # per email, from any number of IPs
+    rate_limit_signups_per_minute: int = 10  # per client IP
 
     # --- Webhooks (transactional outbox) ---------------------------------------------------
     # When unset, no webhook events are recorded.

@@ -33,7 +33,7 @@ flowchart LR
 | A stuck transaction cannot freeze a wallet | `lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout`; a timeout answers **503 + Retry-After**, safe to retry | [test_database_limits.py](tests/test_database_limits.py) |
 | The whole system matches a simple model | Random concurrent workloads (transfers, double-clicks, withdrawals, duplicated bank callbacks) are compared with a dictionary of expected balances | [test_randomized.py](tests/test_randomized.py) |
 
-**117 tests**, all against real PostgreSQL, because row locks, triggers, sequences and
+**121 tests**, all against real PostgreSQL, because row locks, triggers, sequences and
 `SKIP LOCKED` are exactly what is being tested. Every concurrency test was checked by breaking
 the code on purpose (no wallet lock, no lock ordering, no second idempotency check, no payout
 lock) and watching it fail. How each technique works: [DESIGN.md §13](docs/DESIGN.md#13-how-it-is-tested).
@@ -80,8 +80,8 @@ Amounts are strings with at most two decimals (`"125.50"`), never floats.
 
 | Method | Path | |
 |---|---|---|
-| `POST` | `/auth/register` | Create a user and their INR wallet |
-| `POST` | `/auth/login` | Get a JWT (rate limited per IP) |
+| `POST` | `/auth/register` | Create a user and their INR wallet (rate limited per IP) |
+| `POST` | `/auth/login` | Get a JWT (rate limited per IP and per account) |
 | `GET` | `/auth/me` | Current user |
 | `GET` `POST` | `/accounts` | List wallets / open a wallet in another currency |
 | `GET` | `/accounts/{id}` | Wallet and balance |
@@ -141,7 +141,7 @@ app/
   workers/main.py             the worker process
   routers/                    thin HTTP layer
 alembic/versions/             schema, constraints and triggers: the rules that live in the database
-tests/                        117 tests against PostgreSQL, including randomized and migration tests
+tests/                        121 tests against PostgreSQL, including randomized and migration tests
 frontend/                     React wallet: statement with running balances, live payout status,
                               and a double-send demo
 ```

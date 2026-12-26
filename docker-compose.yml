@@ -53,9 +53,11 @@ services:
     build: .
     environment:
       <<: *app-env
-      # Trust X-Forwarded-For from the frontend proxy, so per-IP login limits see the real client.
+      # Believe X-Forwarded-For, so per-IP limits see the real client. That is safe because the
+      # frontend proxy overwrites the header, and the port below is open to this machine only:
+      # nobody on the network can reach the API without going through the proxy.
       FORWARDED_ALLOW_IPS: '*'
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     depends_on:
       migrate: {condition: service_completed_successfully}
       redis: {condition: service_healthy}

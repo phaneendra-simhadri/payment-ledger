@@ -11,7 +11,7 @@ from app.errors import ApiError
 from app.models import Account, User
 from app.schemas.auth import LoginRequest, RegisterRequest, TokenOut, UserOut
 from app.security import create_access_token, current_user, hash_password, verify_password
-from app.services.rate_limiter import limit_logins
+from app.services.rate_limiter import limit_account_logins, limit_logins, limit_signups
 
 router = APIRouter(prefix='/auth', tags=['auth'])
 
@@ -22,7 +22,7 @@ def user_out(user: User) -> UserOut:
     return UserOut(user_id=user.id, email=user.email, name=user.name)
 
 
-@router.post('/register', status_code=201, response_model=UserOut)
+@router.post('/register', status_code=201, response_model=UserOut, dependencies=[Depends(limit_signups)])
 async def register(body: RegisterRequest, session: AsyncSession = Depends(get_session)) -> UserOut:
     """Create a user and their first (INR) wallet in one database transaction."""
     user = User(email=body.email.lower(), name=body.name, password_hash=await hash_password(body.password))
@@ -39,6 +39,7 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(get_se
 
 @router.post('/login', response_model=TokenOut, dependencies=[Depends(limit_logins)])
 async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)) -> TokenOut:
+    await limit_account_logins(body.email)
     user = await session.scalar(select(User).where(User.email == body.email.lower()))
     # verify_password runs even when the user does not exist, so timing does not reveal that.
     if not await verify_password(body.password, user.password_hash if user else None) or user is None:

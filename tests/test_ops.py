@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
 from app.config import settings
-from app.services import ledger
+from app.main import app
+from app.services import ledger, rate_limiter
 from tests.helpers import API, deposit, register
 
 
@@ -59,6 +63,10 @@ def rate_limits(monkeypatch):
     monkeypatch.setattr(settings, 'rate_limit_enabled', True)
     monkeypatch.setattr(settings, 'rate_limit_mutations_per_minute', 3)
     monkeypatch.setattr(settings, 'rate_limit_logins_per_minute', 2)
+    monkeypatch.setattr(settings, 'rate_limit_logins_per_account_per_minute', 3)
+    monkeypatch.setattr(settings, 'rate_limit_signups_per_minute', 2)
+    # Stop the limiter's clock, so no test can straddle two one-minute windows.
+    monkeypatch.setattr(rate_limiter, 'time', SimpleNamespace(time=lambda: 1_000_000_000.0))
 
 
 async def test_mutations_are_rate_limited_per_user(client, rate_limits):
@@ -78,3 +86,37 @@ async def test_login_attempts_are_rate_limited(client, rate_limits):
     body = {'email': 'ghost@example.com', 'password': 'guess guess'}
     statuses = [(await client.post(f'{API}/auth/login', json=body)).status_code for _ in range(3)]
     assert statuses == [401, 401, 429]
+
+
+async def post_from(ip: str, path: str, body: dict[str, str]) -> httpx.Response:
+    """The same request, arriving from a different client address."""
+    transport = httpx.ASGITransport(app=app, client=(ip, 50000))
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as http:
+        return await http.post(f'{API}{path}', json=body)
+
+
+async def test_one_account_is_protected_from_guesses_spread_over_many_addresses(client, rate_limits):
+    """No single address reaches its own limit, so only the per-account limit can stop this."""
+    alice = await register(client, 'Alice')  # signs in once: 1 of the account's 3 attempts
+    for email in (alice.email, 'ghost@example.com'):
+        used = 1 if email == alice.email else 0
+        statuses = [
+            (await post_from(f'10.0.0.{i}', '/auth/login', {'email': email, 'password': 'a wrong guess'})).status_code
+            for i in range(5)
+        ]
+        # An unknown email is limited exactly like a real one, so 429 does not reveal who is registered.
+        assert statuses == [401] * (3 - used) + [429] * (2 + used), email
+
+    # Changing the case of the email does not start a new count.
+    shouted = await post_from('10.0.0.99', '/auth/login', {'email': alice.email.upper(), 'password': 'a wrong guess'})
+    assert shouted.status_code == 429
+
+
+async def test_signups_are_rate_limited_per_address(client, rate_limits):
+    def new_user(i: int) -> dict[str, str]:
+        return {'email': f'new{i}@example.com', 'name': 'New', 'password': 'long enough'}
+
+    statuses = [(await post_from('10.0.0.1', '/auth/register', new_user(i))).status_code for i in range(3)]
+    assert statuses == [201, 201, 429]
+    # Someone at another address can still sign up.
+    assert (await post_from('10.0.0.2', '/auth/register', new_user(3))).status_code == 201

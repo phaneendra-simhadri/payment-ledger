@@ -48,7 +48,7 @@ The tests need an empty PostgreSQL database that they are allowed to wipe:
 ```powershell
 createdb payment_ledger_test
 $env:TEST_DATABASE_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/payment_ledger_test"
-pytest                                        # 117 tests, about 35 s
+pytest                                        # 121 tests, about a minute
 pytest --cov                                  # with coverage
 pytest tests/test_concurrency.py -v           # just the concurrency proofs
 pytest tests/test_randomized.py -v            # random concurrent workloads checked against a model
@@ -62,6 +62,7 @@ head), so it tests the migrations too.
 
 ```powershell
 python -m scripts.smoke_test http://localhost:8000    # walks the whole system; needs ADMIN_API_KEY=local-admin-key
+                                                      # (on :8080, through nginx, it also tests the login limit)
 $env:RATE_LIMIT_ENABLED = "false"; uvicorn app.main:app --workers 4
 locust -f locustfile.py --host http://localhost:8000 --headless -u 100 -r 20 -t 60s
 ```

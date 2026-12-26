@@ -11,6 +11,7 @@ not take the payment API down with it.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
 
@@ -99,7 +100,31 @@ async def limit_reads(user: User = Depends(current_user)) -> User:
     return user
 
 
+def _client_ip(request: Request) -> str:
+    # Behind a proxy this is the address the proxy reports, so the proxy must overwrite
+    # X-Forwarded-For and never append to what the client sent (see frontend/nginx.conf).
+    return request.client.host if request.client else 'unknown'
+
+
 async def limit_logins(request: Request) -> None:
-    # Login is unauthenticated, so the limit is per client IP. It slows down password guessing.
-    client_ip = request.client.host if request.client else 'unknown'
-    await _enforce(f'login:{client_ip}', settings.rate_limit_logins_per_minute)
+    """Per client IP: slows down one machine guessing passwords for many accounts."""
+    await _enforce(f'login:{_client_ip(request)}', settings.rate_limit_logins_per_minute)
+
+
+async def limit_account_logins(email: str) -> None:
+    """Per account: slows down many machines guessing the password of one account.
+
+    Every attempt counts, not only failures: counting is then one atomic increment before the
+    password is checked, so parallel guesses cannot slip past. Unknown emails are counted the
+    same way, so the limit does not reveal who is registered.
+
+    Someone can use this to block an account's login until the minute ends. That is why the
+    limit is higher than the per-IP one: a single machine always hits its own limit first.
+    """
+    account = hashlib.sha256(email.lower().encode()).hexdigest()[:32]  # no email addresses in Redis keys
+    await _enforce(f'login-account:{account}', settings.rate_limit_logins_per_account_per_minute)
+
+
+async def limit_signups(request: Request) -> None:
+    """Per client IP: each sign-up costs a deliberately slow bcrypt hash, so it must not be free to repeat."""
+    await _enforce(f'signup:{_client_ip(request)}', settings.rate_limit_signups_per_minute)

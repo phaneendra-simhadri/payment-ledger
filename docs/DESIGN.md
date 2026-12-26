@@ -328,7 +328,7 @@ while payments keep committing. `pg_try_advisory_xact_lock` makes sure only one 
 time across all workers. The job refuses a session that has already run a query, because there
 the isolation level would be silently ignored (SQLAlchemy only warns, and the test suite turns
 that warning into a failure). Each check has a test that tampers with the database and expects
-the check to name the exact row.
+the report to point at what is wrong.
 
 ## 9. History pagination
 
@@ -372,9 +372,10 @@ tuned without reconnecting, and so a test can lower it to 200 ms to prove the 50
 | Passwords | bcrypt (cost 12), run in a thread pool: hashing takes ~250 ms of CPU and would otherwise block the event loop. Passwords over bcrypt's 72-byte limit are refused, not silently truncated. |
 | Login timing | A dummy hash is checked when the email does not exist, so response time does not reveal which emails are registered. |
 | Tokens | Short-lived HS256 JWT (PyJWT). `exp` and `sub` required; `alg: none` rejected. |
-| Enumeration | Another user's wallet or payout returns **404**, the same as a missing one, not 403. |
+| Enumeration | Another user's wallet or payout returns **404**, the same as a missing one, not 403. Sign-up still answers `409 EMAIL_TAKEN`, slowed by its rate limit; closing that fully needs an email round trip. |
 | Data leaks | Transfer responses and webhooks never contain the other party's balance (tested). |
-| Abuse | Fixed-window rate limits in Redis: per user for mutations and reads, per IP for login. If Redis is down the limiter **fails open**: a broken limiter should not take payments down. |
+| Abuse | Fixed-window rate limits in Redis: per user for mutations and reads, per IP for login and sign-up (each costs a bcrypt hash), and per account for login, so guesses spread over many addresses are slowed too. If Redis is down the limiter **fails open**: a broken limiter should not take payments down. |
+| Client address | nginx **overwrites** `X-Forwarded-For` with the address it sees. Appending would let a client put a fake address first and get a fresh login budget per request. In Compose the API port is open to this machine only, so the network can reach it only through nginx. The smoke test tries the fake header. |
 | Operators | Admin endpoints need `X-Admin-Key` (constant-time compare) and do not exist when no key is configured. |
 | Production config | The app refuses to start in production with default or short secrets, and the simulated bank cannot run there. |
 | Errors | Unexpected exceptions return a generic 500 with a `request_id`; the stack trace only goes to the logs. |
@@ -392,7 +393,7 @@ tuned without reconnecting, and so a test can lower it to 200 ms to prove the 50
 
 ## 13. How it is tested
 
-117 tests, all against real PostgreSQL: row locks, triggers, `SKIP LOCKED`, sequences and
+121 tests, all against real PostgreSQL: row locks, triggers, `SKIP LOCKED`, sequences and
 isolation levels are exactly what is being tested, and SQLite has none of them.
 
 | Technique | Example |
@@ -401,7 +402,7 @@ isolation levels are exactly what is being tested, and SQLite has none of them.
 | **Forced races** | Hold a row lock, let 20 requests queue behind it, release them together. Turns "probably races" into "certainly races". |
 | **Mutation testing by hand** | Remove the wallet lock, the lock ordering, the second idempotency check or the payout lock: the matching tests fail every time. A test that cannot fail proves nothing. |
 | **Model-based randomized testing** | [test_randomized.py](../tests/test_randomized.py): 180 random concurrent operations per seed (transfers, deposits, withdrawals, double-clicks, duplicated bank callbacks) checked against a dictionary of expected balances, then every reconciliation check. Seeds are fixed, so a failure is reproducible. It found the refused-then-accepted idempotency case (§5). |
-| Tamper tests | Edit a balance, a running balance or a payout status behind the application's back; reconciliation must name the row. |
+| Tamper tests | Edit a balance, a running balance or a payout status, add a one-sided entry, or empty the ledger behind the application's back; reconciliation must point at the damage. |
 | Migration tests | The suite builds the schema by running every migration down and up. A dedicated test writes history in the *old* schema, out of time order, migrates, and checks the backfilled `seq` and running balances. |
 | End to end | [scripts/smoke_test.py](../scripts/smoke_test.py) drives the real stack (API, worker, simulated bank, webhook receiver) in CI with Docker Compose. |
 | Strictness | SQLAlchemy warnings fail the suite; lint (ruff, including security rules) runs in CI. |
@@ -423,7 +424,7 @@ isolation levels are exactly what is being tested, and SQLite has none of them.
 
 **Fundamentals**
 1. *Why not just store a balance?* §1: auditability; every rupee traces to entries.
-2. *Why is the bank account's balance negative?* §1: it equals the money users hold on the platform.
+2. *Why is the bank account's balance negative?* §1: it equals all the money on the platform: wallets plus payouts still in clearing.
 3. *What does the database guarantee on its own?* §2: balance, append-only, non-negative, unique keys, payout consistency.
 
 **Concurrency**
